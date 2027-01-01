@@ -1,8 +1,7 @@
 name: Require PR label
 
 on:
-  pull_request:
-    types: [opened, reopened, labeled, unlabeled, synchronize]
+  workflow_dispatch:
 
 jobs:
   label:

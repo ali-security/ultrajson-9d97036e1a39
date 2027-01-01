@@ -2,15 +2,6 @@
 name: Deploy
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    paths:
-      - ".github/workflows/deploy.yml"
-  release:
-    types:
-      - published
   workflow_dispatch:
 
 env:
@@ -19,10 +10,16 @@ env:
 jobs:
   build-native-wheels:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macOS-latest, ubuntu-latest]
+        include:
+          # ubuntu-24.04: the manylinux2014_i686 (32-bit glibc 2.17) container cannot resolve hosts on ubuntu-latest.
+          - {os: ubuntu-24.04, archs: "x86_64 i686"}
+          - {os: macOS-latest, archs: "x86_64 arm64"}
+          # windows-2022 (VS 2022 MSVC): windows-latest's VS 2026 toolset makes the x64 .pyd import strlen from api-ms-win-crt-string-l1-1-0.dll, which the public wheels do not.
+          - {os: windows-2022, archs: "AMD64 x86"}
 
     steps:
       - uses: actions/checkout@v4
@@ -42,15 +39,29 @@ jobs:
           output-dir: dist
         # Options are supplied via environment variables:
         env:
-          # Build separate wheels for macOS's different architectures.
+          # Build the full public Python matrix (CPython + PyPy).
+          CIBW_BUILD: "cp38-* cp39-* cp310-* cp311-* cp312-* cp313-* pp38-* pp39-* pp310-*"
+          # CPython 3.13 was still prerelease on the 2024-05-14 target date;
+          # cibuildwheel 2.18.0 skips cp313 unless prerelease CPython is enabled.
+          CIBW_PRERELEASE_PYTHONS: "1"
+          # Build separate wheels for macOS's different architectures / Linux archs / Windows archs.
           CIBW_ARCHS_MACOS: "x86_64 arm64"
-          # Build only on Linux architectures that don't need qemu emulation.
           CIBW_ARCHS_LINUX: "x86_64 i686"
-          # Include latest Python beta.
-          CIBW_PRERELEASE_PYTHONS: True
-          # Run the test suite after each build.
-          CIBW_TEST_REQUIRES: "pytest"
-          CIBW_TEST_COMMAND: pytest {package}/tests
+          CIBW_ARCHS_WINDOWS: "AMD64 x86"
+          # Byte-equivalence: pin build deps to release-era and stamp the version
+          # (setuptools_scm can't read the tag on the fork). PIP_INDEX_URL must be
+          # in CIBW_ENVIRONMENT so the isolated build env resolves era-correct
+          # setuptools/wheel and the WHEEL Generator watermark stays fixed.
+          CIBW_ENVIRONMENT: "SETUPTOOLS_SCM_PRETEND_VERSION=5.10.0 PIP_INDEX_URL=https://:2024-05-14@time-machines-pypi.sealsecurity.io/"
+          # Pin the wheel generator so WHEEL Generator: stays bdist_wheel (0.43.0).
+          CIBW_BEFORE_BUILD_LINUX: "pip install 'wheel==0.43.0' 'setuptools>=42' 'setuptools_scm[toml]>=3.4'"
+          CIBW_BEFORE_BUILD_MACOS: "pip install 'wheel==0.43.0' 'setuptools>=42' 'setuptools_scm[toml]>=3.4'"
+          CIBW_BEFORE_BUILD_WINDOWS: 'pip install "wheel==0.43.0" "setuptools>=42" "setuptools_scm[toml]>=3.4"'
+          # CentOS vault fix for the EOL manylinux2014 (CentOS 7) base — mirrors are gone.
+          CIBW_BEFORE_ALL_LINUX: "sed -i 's/mirrorlist/#mirrorlist/g; s|#\\?baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' /etc/yum.repos.d/CentOS-*.repo || true"
+          # The test suite runs in test.yml (named alongside this workflow); the
+          # time-machine index resolves an ancient pytest incompatible with modern Python.
+          CIBW_TEST_COMMAND: ""
 
       - name: Upload as build artifacts
         uses: actions/upload-artifact@v4
@@ -58,20 +69,11 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: dist/*.whl
 
-  build-QEMU-emulated-wheels:
-    runs-on: ubuntu-latest
+  build-linux-aarch64-wheels:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
     strategy:
       fail-fast: false
-      matrix:
-        python-version:
-          - pp39
-          - pp310
-          - cp38
-          - cp39
-          - cp310
-          - cp311
-          - cp312
-          - cp313
 
     steps:
       - uses: actions/checkout@v4
@@ -84,10 +86,6 @@ jobs:
           cache: pip
           cache-dependency-path: ".github/workflows/deploy.yml"
 
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       # https://github.com/pypa/cibuildwheel
       - name: Build wheels
         uses: pypa/cibuildwheel@v2.18.0
@@ -95,29 +93,35 @@ jobs:
           output-dir: dist
         # Options are supplied via environment variables:
         env:
-          # Build only the currently selected Linux architecture (so we can
-          # parallelise for speed).
+          # Build the full public Python matrix (CPython + PyPy).
+          CIBW_BUILD: "cp38-* cp39-* cp310-* cp311-* cp312-* cp313-* pp38-* pp39-* pp310-*"
+          # CPython 3.13 was still prerelease on the 2024-05-14 target date;
+          # cibuildwheel 2.18.0 skips cp313 unless prerelease CPython is enabled.
+          CIBW_PRERELEASE_PYTHONS: "1"
+          # Native aarch64 on ubuntu-24.04-arm — no QEMU emulation.
           CIBW_ARCHS_LINUX: "aarch64"
-          # Likewise, select only one Python version per job to speed this up.
-          CIBW_BUILD: "${{ matrix.python-version }}-*"
-          # Include latest Python beta.
-          CIBW_PRERELEASE_PYTHONS: True
-          # Run the test suite after each build.
-          CIBW_TEST_REQUIRES: "pytest"
-          CIBW_TEST_COMMAND: pytest {package}/tests
+          # Byte-equivalence: same pins as the native job.
+          CIBW_ENVIRONMENT: "SETUPTOOLS_SCM_PRETEND_VERSION=5.10.0 PIP_INDEX_URL=https://:2024-05-14@time-machines-pypi.sealsecurity.io/"
+          CIBW_BEFORE_BUILD_LINUX: "pip install 'wheel==0.43.0' 'setuptools>=42' 'setuptools_scm[toml]>=3.4'"
+          # CentOS vault fix for the EOL manylinux2014 (CentOS 7) base — mirrors are gone.
+          CIBW_BEFORE_ALL_LINUX: "sed -i 's/mirrorlist/#mirrorlist/g; s|#\\?baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' /etc/yum.repos.d/CentOS-*.repo || true"
+          # The test suite runs in test.yml (named alongside this workflow).
+          CIBW_TEST_COMMAND: ""
 
       - name: Upload as build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-qemu-${{ matrix.python-version }}
+          name: wheels-linux-aarch64
           path: dist/*.whl
 
-  build-sdist-and-upload:
+  build-sdist:
     runs-on: ubuntu-latest
-    needs: ['build-native-wheels', 'build-QEMU-emulated-wheels']
-    permissions:
-      # IMPORTANT: this permission is mandatory for trusted publishing
-      id-token: write
+    timeout-minutes: 20
+    env:
+      # setuptools_scm can't read the release tag on the fork; build with
+      # release-era setuptools so PKG-INFO matches the public sdist.
+      SETUPTOOLS_SCM_PRETEND_VERSION: "5.10.0"
+      PIP_INDEX_URL: "https://:2024-05-14@time-machines-pypi.sealsecurity.io/"
 
     steps:
       - uses: actions/checkout@v4
@@ -127,7 +131,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: "setup.py"
 
@@ -136,43 +140,15 @@ jobs:
           python -m pip install -U pip
           python -m pip install -U build twine
 
-      - name: Download wheels from build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: wheels-*
-          merge-multiple: true
-          path: dist-wheels/
-
       - name: Build package
         run: |
           git tag
           python -m build --sdist
           twine check --strict dist/*
-          twine check --strict dist-wheels/*
 
-      - name: Publish wheels to PyPI
-        if: github.event.action == 'published'
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Upload sdist as build artifact
+        uses: actions/upload-artifact@v4
         with:
-          packages-dir: dist-wheels/
-
-      - name: Publish sdist to PyPI
-        if: github.event.action == 'published'
-        uses: pypa/gh-action-pypi-publish@release/v1
-
-      - name: Publish wheels to TestPyPI
-        if: |
-          github.repository == 'ultrajson/ultrajson' &&
-          github.ref == 'refs/heads/main'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          packages-dir: dist-wheels/
-
-      - name: Publish sdist to TestPyPI
-        if: |
-          github.repository == 'ultrajson/ultrajson' &&
-          github.ref == 'refs/heads/main'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
