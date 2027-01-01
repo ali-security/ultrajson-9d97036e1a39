@@ -581,6 +581,7 @@ ISITERABLE:
 INVALID:
   PRINTMARK();
   tc->type = JT_INVALID;
+  Py_XDECREF(pc->newObj);
   PyObject_Free(tc->prv);
   tc->prv = NULL;
   return;

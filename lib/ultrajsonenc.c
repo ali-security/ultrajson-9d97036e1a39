@@ -924,6 +924,7 @@ static void encode(JSOBJ obj, JSONObjectEncoder *enc, const char *name, size_t c
       if(!value)
       {
         SetError(obj, enc, "utf-8 encoding error");
+        enc->endTypeContext(obj, &tc);
         return;
       }
 
@@ -964,6 +965,7 @@ static void encode(JSOBJ obj, JSONObjectEncoder *enc, const char *name, size_t c
       if(!value)
       {
         SetError(obj, enc, "utf-8 encoding error");
+        enc->endTypeContext(obj, &tc);
         return;
       }
 

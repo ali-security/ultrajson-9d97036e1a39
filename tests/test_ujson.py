@@ -1,6 +1,7 @@
 import datetime as dt
 import decimal
 import enum
+import gc
 import io
 import json
 import math
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import types
 import uuid
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 
@@ -1175,6 +1177,41 @@ def test_default_function():
         ujson.dumps(unjsonable_obj, default=default)
 
 
+def test_default_function_failure_releases_result():
+    class UnjsonableObject:
+        pass
+
+    getrefcount = getattr(sys, "getrefcount", lambda x: 0)
+
+    # Recursive default: the last result returned by default must be released
+    # when the maximum recursion depth is hit.
+    unjsonable_obj = UnjsonableObject()
+    old = getrefcount(unjsonable_obj)
+    with pytest.raises(TypeError, match="maximum recursion depth exceeded"):
+        ujson.dumps(unjsonable_obj, default=lambda value: value)
+    assert getrefcount(unjsonable_obj) == old
+
+    # default returns an object which then fails to serialize.
+    data = b"".join([b"reject", b"ed"])
+    old = getrefcount(data)
+    with pytest.raises(TypeError, match="reject_bytes is on"):
+        ujson.dumps(UnjsonableObject(), default=lambda value: data, reject_bytes=True)
+    assert getrefcount(data) == old
+
+    # default succeeds once, then raises on its own result.
+    result = UnjsonableObject()
+
+    def default(value):
+        if value is result:
+            raise ValueError("invalid value")
+        return result
+
+    old = getrefcount(result)
+    with pytest.raises(ValueError, match="invalid value"):
+        ujson.dumps(UnjsonableObject(), default=default)
+    assert getrefcount(result) == old
+
+
 @pytest.mark.parametrize("indent", [999, 1000, 1001, 1 << 30, 1 << 63, 1 << 128])
 def test_dump_huge_indent(indent):
     obj = {"list": [1, [2, 3], 4], "nested": {"key": "value", "a": True}}
@@ -1267,6 +1304,29 @@ def no_memory_leak(func_code, n=None):
 @pytest.mark.parametrize("input", ['["a" * 11000, b""]'])
 def test_no_memory_leak_encoding_errors(input):
     no_memory_leak(f"functools.partial(ujson.dumps, {input})")
+
+
+@pytest.mark.skipif(
+    hasattr(sys, "pypy_version_info"), reason="PyPy uses incompatible GC"
+)
+def test_no_memory_leak_recursive_default():
+    class UnjsonableObject:
+        pass
+
+    # Each default call allocates a new unserializable object until the
+    # maximum recursion depth is hit: all of them must be freed.
+    results = weakref.WeakSet()
+
+    def default(value):
+        result = UnjsonableObject()
+        results.add(result)
+        return result
+
+    for _ in range(10):
+        with pytest.raises(TypeError, match="maximum recursion depth exceeded"):
+            ujson.dumps(UnjsonableObject(), default=default)
+    gc.collect()
+    assert len(results) == 0
 
 
 @pytest.mark.parametrize(
